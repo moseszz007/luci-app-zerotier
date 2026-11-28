@@ -2,26 +2,28 @@
 'require view';
 'require fs';
 'require dom';
-'require uci';
 'require ui';
 'require poll';
 'require rpc';
 
 /*
- * ZeroTier control panel.
+ * ZeroTier control panel (Russian UI).
  *
- * State comes from two places:
- *   - procd/ubus "service" for the daemon state (running / enabled at boot);
- *   - `zerotier-cli -j <cmd>` for the live node (info, listnetworks, listpeers).
- * Anything that must survive a restart is written to /etc/config/zerotier:
- *   section "global"  -> enabled, port
- *   section "network" -> id, allow_managed, allow_global, allow_default, allow_dns
- * The init script rebuilds /var/lib/zerotier-one from that config on every
- * start, so UCI is the source of truth and the CLI is used for instant effect.
+ * Состояние:
+ *   - procd/ubus "service" — запущена ли служба и включена ли в автозапуск;
+ *   - `zerotier-cli -j ...` — живое состояние узла (info, listnetworks, listpeers);
+ *   - `uci show zerotier` — конфиг на диске.
+ *
+ * Почему не JS-модуль uci: в этой сборке LuCI правки через rpcd складываются
+ * в сессионную «дельту» и применяются только через uci.apply(), а apply()
+ * дергает procd-триггер и перезапускает ZeroTier (с обрывом туннелей).
+ * Поэтому читаем и пишем напрямую через /sbin/uci: конфиг на диске сразу
+ * совпадает с тем, что видит панель, и демон не перезапускается.
  */
 
 const CLI = '/usr/bin/zerotier-cli';
 const INIT = '/etc/init.d/zerotier';
+const UCI = '/sbin/uci';
 const CONF = 'zerotier';
 
 const callServiceList = rpc.declare({
@@ -42,13 +44,23 @@ const NET_STATUS = {
 };
 
 const FLAGS = [
-	[ 'allow_managed', 'allowManaged', _('Managed IPs') ],
-	[ 'allow_global', 'allowGlobal', _('Global IPs') ],
-	[ 'allow_default', 'allowDefault', _('Default route') ],
-	[ 'allow_dns', 'allowDNS', _('DNS') ]
+	[ 'allow_managed', 'allowManaged', 'IP управляемой сети' ],
+	[ 'allow_global', 'allowGlobal', 'Глобальные IP' ],
+	[ 'allow_default', 'allowDefault', 'Маршрут по умолчанию' ],
+	[ 'allow_dns', 'allowDNS', 'DNS' ]
 ];
 
-/* ---------- small helpers ---------- */
+const ACTION_NAMES = { start: 'запуск', stop: 'остановка', restart: 'перезапуск' };
+
+/* ---------- запуск команд ---------- */
+
+/* Любой зависший RPC не должен оставлять страницу на «Загрузка…». */
+function withTimeout(promise, ms, fallback) {
+	return Promise.race([
+		Promise.resolve(promise).catch(function () { return fallback; }),
+		new Promise(function (resolve) { setTimeout(function () { resolve(fallback); }, ms); })
+	]);
+}
 
 function execOpts(cmd, args) {
 	return fs.exec(cmd, args || []).catch(function (err) {
@@ -80,6 +92,76 @@ function cliRun(cmd, args) {
 	});
 }
 
+function uciRun(args) {
+	return execOpts(UCI, args.map(String)).then(function (res) {
+		if (res.code !== 0)
+			throw new Error(((res.stderr || res.stdout) || 'uci завершился с ошибкой.').trim());
+
+		return (res.stdout || '').trim();
+	});
+}
+
+function uciSet(path, value) {
+	return uciRun([ 'set', path + '=' + value ]);
+}
+
+function uciCommit() {
+	return uciRun([ 'commit', CONF ]);
+}
+
+/* ---------- чтение конфига ---------- */
+
+function unquote(value) {
+	var v = String(value == null ? '' : value);
+
+	if (v.length >= 2 && v.charAt(0) === "'" && v.charAt(v.length - 1) === "'")
+		v = v.substring(1, v.length - 1);
+
+	return v;
+}
+
+function parseUciShow(text) {
+	var map = {};
+
+	String(text || '').split('\n').forEach(function (line) {
+		line = line.trim();
+
+		if (!line || line.charAt(0) === '#')
+			return;
+
+		var eq = line.indexOf('=');
+
+		if (eq < 0)
+			return;
+
+		var path = line.substring(0, eq);
+		var value = line.substring(eq + 1);
+		var parts = path.split('.');
+
+		if (parts.length < 2 || parts[0] !== CONF)
+			return;
+
+		var section = parts[1];
+		var option = parts.length > 2 ? parts.slice(2).join('.') : null;
+
+		if (!map[section])
+			map[section] = { name: section, type: '', opts: {} };
+
+		if (option == null)
+			map[section].type = value;
+		else
+			map[section].opts[option] = unquote(value);
+	});
+
+	return Object.keys(map).map(function (name) { return map[name]; });
+}
+
+function isTrue(value) {
+	return value == 1 || value === true || value === '1' || value === 'true';
+}
+
+/* ---------- вспомогательное ---------- */
+
 function notify(msg, type) {
 	ui.addNotification(null, E('p', {}, msg), type || 'info');
 }
@@ -89,16 +171,31 @@ function badge(text, kind) {
 }
 
 function shortId(nwid) {
-	return nwid ? nwid.substr(0, 10) : '—';
+	return nwid ? String(nwid).substr(0, 10) : '—';
 }
 
-function formatLatency(ms) {
-	return (typeof ms === 'number' && ms >= 0) ? ms + ' ms' : _('unknown');
+function nodePort(node) {
+	var p = node && (node.port
+		|| (node.config && node.config.settings && node.config.settings.primaryPort)
+		|| (node.settings && node.settings.primaryPort));
+
+	return p ? String(p) : '—';
+}
+
+function peerVersion(version) {
+	var v = String(version || '');
+
+	return (!v || v.charAt(0) === '-') ? '—' : v;
 }
 
 function serviceStatus() {
-	return L.resolveDefault(callServiceList('zerotier'), {}).then(function (res) {
-		var svc = (res && res.zerotier) || {};
+	/* ubus "service list" в этой сборке не отдаёт флаг автозапуска,
+	 * поэтому его берём у самого init-скрипта: /etc/init.d/zerotier enabled. */
+	return Promise.all([
+		withTimeout(L.resolveDefault(callServiceList('zerotier'), {}), 8000, {}),
+		withTimeout(execOpts(INIT, [ 'enabled' ]), 5000, { code: 1 })
+	]).then(function (res) {
+		var svc = (res[0] && res[0].zerotier) || {};
 		var inst = svc.instances || {};
 		var running = false;
 
@@ -106,49 +203,60 @@ function serviceStatus() {
 			if (inst[name] && inst[name].running)
 				running = true;
 
-		return { running: running, enabled: svc.enabled === true };
+		return {
+			running: running,
+			enabled: (svc.enabled === true) || res[1].code === 0
+		};
 	});
 }
 
-function globalSection() {
-	var sections = uci.sections(CONF, 'zerotier') || [];
-
-	for (var i = 0; i < sections.length; i++)
-		if (sections[i]['.name'] === 'global')
-			return sections[i];
-
-	return null;
-}
-
-function networkSections() {
-	return (uci.sections(CONF, 'network') || []).filter(function (s) { return s.id; });
-}
-
-function findNetwork(nwid) {
-	var list = networkSections();
-
-	for (var i = 0; i < list.length; i++)
-		if (String(list[i].id).toLowerCase() === String(nwid).toLowerCase())
-			return list[i];
-
-	return null;
-}
-
-function isTrue(value) {
-	return value === '1' || value === 1 || value === true || value === 'true';
-}
-
-function saveConfig() {
-	return uci.save().then(function () { return uci.commit(CONF); });
-}
-
-/* ---------- view ---------- */
+/* ---------- страница ---------- */
 
 return view.extend({
 	load: function () {
-		return uci.load(CONF).then(function () {
-			return serviceStatus();
+		var self = this;
+
+		return serviceStatus().then(function (status) {
+			self.status = status;
+			return self.loadConfig();
+		}).then(function () {
+			return self.status;
 		});
+	},
+
+	loadConfig: function () {
+		var self = this;
+
+		return withTimeout(execOpts(UCI, [ '-q', 'show', CONF ]), 8000, { code: -1, stdout: '', stderr: '' }).then(function (res) {
+			self.sections = parseUciShow(res.code === 0 ? res.stdout : '');
+			return self.sections;
+		});
+	},
+
+	globalSection: function () {
+		var list = this.sections || [];
+
+		for (var i = 0; i < list.length; i++)
+			if (list[i].name === 'global')
+				return list[i];
+
+		return null;
+	},
+
+	networkSections: function () {
+		return (this.sections || []).filter(function (s) {
+			return s.type === 'network' && s.opts.id;
+		});
+	},
+
+	findNetwork: function (nwid) {
+		var list = this.networkSections();
+
+		for (var i = 0; i < list.length; i++)
+			if (String(list[i].opts.id).toLowerCase() === String(nwid).toLowerCase())
+				return list[i];
+
+		return null;
 	},
 
 	render: function (status) {
@@ -163,13 +271,10 @@ return view.extend({
 			busy: false
 		};
 
-		this.statusBox = E('div', { class: 'zt-status' }, E('em', {}, _('Reading ZeroTier state…')));
-		this.networksBox = E('div', { class: 'zt-networks' }, E('em', {}, _('…')));
-		this.peersBox = E('div', { class: 'zt-peers' }, E('em', {}, _('…')));
-
-		var nodeIdBox = E('div', { class: 'zt-nodeid' }, E('em', {}, _('…')));
-
-		this.nodeIdBox = nodeIdBox;
+		this.statusBox = E('div', { class: 'zt-status' }, E('em', {}, 'Читаю состояние ZeroTier…'));
+		this.networksBox = E('div', { class: 'zt-networks' }, E('em', {}, '…'));
+		this.peersBox = E('div', { class: 'zt-peers' }, E('em', {}, '…'));
+		this.nodeIdBox = E('div', { class: 'zt-nodeid' }, '');
 
 		var joinInput = E('input', {
 			class: 'cbi-input-text',
@@ -179,33 +284,35 @@ return view.extend({
 			maxlength: 16
 		});
 
+		var global = this.globalSection();
+
 		var page = E('div', { class: 'cbi-map zt-page' }, [
-			E('h2', { name: 'content' }, _('ZeroTier')),
+			E('h2', { name: 'content' }, 'ZeroTier'),
 			E('div', { class: 'cbi-map-descr' },
-				_('ZeroTier creates a flat virtual network between devices. Manage the local node, its networks and its peers here.')),
+				'ZeroTier объединяет устройства в плоскую виртуальную сеть. Здесь — состояние узла, его сети и пиры.'),
 
 			E('div', { class: 'zt-card' }, [
 				E('div', { class: 'zt-card-head' }, [
-					E('h3', {}, _('Node')),
+					E('h3', {}, 'Узел'),
 					E('div', { class: 'zt-actions' }, [
-						this.button(_('Start'), 'cbi-button-apply', function () { return self.serviceAction('start'); }),
-						this.button(_('Stop'), 'cbi-button-reset', function () { return self.serviceAction('stop'); }),
-						this.button(_('Restart'), 'cbi-button-action', function () { return self.serviceAction('restart'); }),
-						this.button(_('Enabled at boot'), 'cbi-button-neutral', function () { return self.toggleBoot(); })
+						this.button('Запустить', 'cbi-button-apply', function () { return self.serviceAction('start'); }),
+						this.button('Остановить', 'cbi-button-reset', function () { return self.serviceAction('stop'); }),
+						this.button('Перезапустить', 'cbi-button-action', function () { return self.serviceAction('restart'); }),
+						this.button('Автозапуск', 'cbi-button-neutral', function () { return self.toggleBoot(); })
 					])
 				]),
 				this.statusBox,
-				nodeIdBox
+				this.nodeIdBox
 			]),
 
 			E('div', { class: 'zt-card' }, [
 				E('div', { class: 'zt-card-head' }, [
-					E('h3', {}, _('Join a network')),
-					E('span', { class: 'zt-hint' }, _('16 hex characters, from my.zerotier.com'))
+					E('h3', {}, 'Подключить сеть'),
+					E('span', { class: 'zt-hint' }, '16 hex-символов из my.zerotier.com')
 				]),
 				E('div', { class: 'zt-joinrow' }, [
 					joinInput,
-					this.button(_('Join'), 'cbi-button-apply', function () {
+					this.button('Подключить', 'cbi-button-apply', function () {
 						return self.joinNetwork(joinInput);
 					})
 				])
@@ -213,35 +320,35 @@ return view.extend({
 
 			E('div', { class: 'zt-card' }, [
 				E('div', { class: 'zt-card-head' }, [
-					E('h3', {}, _('Networks')),
-					this.button(_('Refresh'), 'cbi-button-neutral', function () { return self.refresh(true); })
+					E('h3', {}, 'Сети'),
+					this.button('Обновить', 'cbi-button-neutral', function () { return self.refresh(true); })
 				]),
 				this.networksBox
 			]),
 
 			E('div', { class: 'zt-card' }, [
 				E('div', { class: 'zt-card-head' }, [
-					E('h3', {}, _('Settings')),
-					this.button(_('Apply'), 'cbi-button-apply', function () { return self.applySettings(); })
+					E('h3', {}, 'Настройки'),
+					this.button('Применить', 'cbi-button-apply', function () { return self.applySettings(); })
 				]),
 				E('div', { class: 'zt-field' }, [
-					E('label', {}, _('Primary port')),
+					E('label', { for: 'zt-port' }, 'Основной порт'),
 					E('input', {
 						class: 'cbi-input-text',
 						type: 'number',
 						min: '1024',
 						max: '65535',
 						id: 'zt-port',
-						value: (globalSection() && globalSection().port) || '9993'
+						value: (global && global.opts.port) || '9993'
 					}),
-					E('span', { class: 'zt-hint' }, _('UDP port for the tunnel, 9993 by default.'))
+					E('span', { class: 'zt-hint' }, 'UDP-порт туннеля, по умолчанию 9993.')
 				])
 			]),
 
 			E('div', { class: 'zt-card' }, [
 				E('div', { class: 'zt-card-head' }, [
-					E('h3', {}, _('Peers')),
-					this.button(_('Refresh'), 'cbi-button-neutral', function () { return self.loadPeers(); })
+					E('h3', {}, 'Пиры'),
+					this.button('Обновить', 'cbi-button-neutral', function () { return self.loadPeers(); })
 				]),
 				this.peersBox
 			]),
@@ -260,7 +367,7 @@ return view.extend({
 				'.zt-warn{background:color-mix(in srgb,var(--fs-warn,#b45309) 18%,transparent);color:var(--fs-warn,#b45309)}',
 				'.zt-bad{background:color-mix(in srgb,var(--fs-danger,#dc2626) 18%,transparent);color:var(--fs-danger,#dc2626)}',
 				'.zt-muted{background:color-mix(in srgb,var(--fs-dim,#64748b) 16%,transparent);color:var(--fs-dim,#64748b)}',
-				'.zt-nodeid{margin-top:10px;font-family:var(--fs-mono,ui-monospace),monospace;font-size:.95em;display:flex;gap:10px;align-items:center;flex-wrap:wrap}',
+				'.zt-nodeid{margin-top:10px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.95em;display:flex;gap:10px;align-items:center;flex-wrap:wrap}',
 				'.zt-joinrow{display:flex;gap:10px;flex-wrap:wrap;align-items:center}',
 				'.zt-joinrow input{flex:1 1 240px;min-width:200px;font-family:ui-monospace,monospace}',
 				'.zt-hint{color:var(--fs-faint,#94a3b8);font-size:.85em}',
@@ -294,7 +401,7 @@ return view.extend({
 		});
 	},
 
-	/* ---------- rendering ---------- */
+	/* ---------- отрисовка ---------- */
 
 	button(label, cls, handler) {
 		var btn = E('button', { class: 'cbi-button ' + cls, type: 'button' }, label);
@@ -319,22 +426,22 @@ return view.extend({
 	renderStatus() {
 		var st = this.state;
 		var rows = [
-			E('dt', {}, _('Service')),
+			E('dt', {}, 'Служба'),
 			E('dd', {}, [
-				st.running ? badge(_('running'), 'good') : badge(_('stopped'), 'muted'),
+				st.running ? badge('работает', 'good') : badge('остановлена', 'muted'),
 				' ',
-				st.enabled ? badge(_('autostart on'), 'good') : badge(_('autostart off'), 'muted')
+				st.enabled ? badge('автозапуск вкл', 'good') : badge('автозапуск выкл', 'muted')
 			])
 		];
 
 		if (st.node) {
-			rows.push(E('dt', {}, _('Version')), E('dd', {}, st.node.version || '—'));
-			rows.push(E('dt', {}, _('Online')), E('dd', {},
-				st.node.online ? badge(_('yes'), 'good') : badge(_('no'), 'warn')));
-			rows.push(E('dt', {}, _('UDP port')), E('dd', {}, String(st.node.port || '—')));
+			rows.push(E('dt', {}, 'Версия'), E('dd', {}, st.node.version || '—'));
+			rows.push(E('dt', {}, 'Онлайн'), E('dd', {},
+				st.node.online ? badge('да', 'good') : badge('нет', 'warn')));
+			rows.push(E('dt', {}, 'UDP-порт'), E('dd', {}, nodePort(st.node)));
 		}
 		else if (st.error) {
-			rows.push(E('dt', {}, _('Node')), E('dd', { class: 'zt-hint' }, st.error));
+			rows.push(E('dt', {}, 'Узел'), E('dd', { class: 'zt-hint' }, st.error));
 		}
 
 		dom.content(this.statusBox, E('dl', { class: 'zt-status' }, rows));
@@ -343,7 +450,7 @@ return view.extend({
 			var idText = st.node.address;
 
 			dom.content(this.nodeIdBox, [
-				E('span', { class: 'zt-hint' }, _('Node ID') + ':'),
+				E('span', { class: 'zt-hint' }, 'ID узла:'),
 				E('span', { class: 'zt-mono' }, idText),
 				E('button', {
 					class: 'cbi-button cbi-button-neutral',
@@ -353,13 +460,13 @@ return view.extend({
 
 						try {
 							navigator.clipboard.writeText(idText);
-							notify(_('Node ID copied.'), 'info');
+							notify('ID узла скопирован.', 'info');
 						}
 						catch (e) {
 							notify(idText, 'info');
 						}
 					}
-				}, _('Copy'))
+				}, 'Копировать')
 			]);
 		}
 		else {
@@ -373,18 +480,18 @@ return view.extend({
 
 		if (!this.state.running) {
 			dom.content(this.networksBox, E('p', { class: 'zt-empty' },
-				_('ZeroTier is stopped — start it to see the joined networks.')));
+				'ZeroTier остановлен — запусти службу, чтобы увидеть подключённые сети.'));
 			return;
 		}
 
 		if (!nets.length) {
 			dom.content(this.networksBox, E('p', { class: 'zt-empty' },
-				_('No networks yet. Join one above or add a network in the configuration below.')));
+				'Подключённых сетей нет. Добавь сеть выше или впиши её в /etc/config/zerotier.'));
 			return;
 		}
 
 		var rows = nets.map(function (net) {
-			var cfg = findNetwork(net.nwid) || {};
+			var cfg = self.findNetwork(net.nwid) || { opts: {} };
 			var status = String(net.status || '').toUpperCase();
 			var addrs = (net.assignedAddresses || []).join(', ') || '—';
 
@@ -395,7 +502,7 @@ return view.extend({
 					'data-net': net.nwid
 				});
 
-				box.checked = isTrue(cfg[f[0]]);
+				box.checked = isTrue(cfg.opts[f[0]]);
 
 				box.addEventListener('change', function () {
 					return self.setFlag(net.nwid, f[0], f[1], box.checked, box);
@@ -406,7 +513,7 @@ return view.extend({
 
 			return E('tr', {}, [
 				E('td', {}, [
-					E('div', {}, E('strong', {}, net.name || _('(unnamed)'))),
+					E('div', {}, E('strong', {}, net.name || '(без имени)')),
 					E('div', { class: 'zt-hint zt-mono' }, shortId(net.nwid))
 				]),
 				E('td', {}, badge(status || '?', NET_STATUS[status] || 'muted')),
@@ -419,16 +526,16 @@ return view.extend({
 						ev.preventDefault();
 						return self.leaveNetwork(net.nwid, net.name);
 					}
-				}, _('Leave')))
+				}, 'Выйти'))
 			]);
 		});
 
 		dom.content(this.networksBox, E('table', { class: 'zt-table' }, [
 			E('thead', {}, E('tr', {}, [
-				E('th', {}, _('Network')),
-				E('th', {}, _('Status')),
-				E('th', {}, _('Addresses')),
-				E('th', {}, _('Allow')),
+				E('th', {}, 'Сеть'),
+				E('th', {}, 'Статус'),
+				E('th', {}, 'Адреса'),
+				E('th', {}, 'Разрешить'),
 				E('th', {}, '')
 			])),
 			E('tbody', {}, rows)
@@ -442,36 +549,36 @@ return view.extend({
 		});
 
 		if (!list.length) {
-			dom.content(this.peersBox, E('p', { class: 'zt-empty' }, _('No peers.')));
+			dom.content(this.peersBox, E('p', { class: 'zt-empty' }, 'Пиров нет.'));
 			return;
 		}
 
 		dom.content(this.peersBox, E('table', { class: 'zt-table' }, [
 			E('thead', {}, E('tr', {}, [
-				E('th', {}, _('Address')),
-				E('th', {}, _('Role')),
-				E('th', {}, _('Version')),
-				E('th', {}, _('Latency')),
-				E('th', {}, _('Path'))
+				E('th', {}, 'Адрес'),
+				E('th', {}, 'Роль'),
+				E('th', {}, 'Версия'),
+				E('th', {}, 'Задержка'),
+				E('th', {}, 'Путь')
 			])),
 			E('tbody', {}, list.map(function (p) {
 				var path = '—';
 
 				if (p.paths && p.paths.length && p.paths[0].address)
-					path = p.paths[0].address + (p.paths[0].active ? '' : ' (' + _('passive') + ')');
+					path = p.paths[0].address + (p.paths[0].active ? '' : ' (пассивный)');
 
 				return E('tr', {}, [
 					E('td', { class: 'zt-mono' }, shortId(p.address)),
 					E('td', {}, badge(p.role || '?', p.role === 'LEAF' ? 'muted' : 'good')),
-					E('td', {}, p.version || '—'),
-					E('td', {}, formatLatency(p.latency)),
+					E('td', {}, peerVersion(p.version)),
+					E('td', {}, (typeof p.latency === 'number' && p.latency >= 0) ? p.latency + ' мс' : '—'),
 					E('td', { class: 'zt-mono zt-hint' }, path)
 				]);
 			}))
 		]));
 	},
 
-	/* ---------- data ---------- */
+	/* ---------- данные ---------- */
 
 	refresh(withPeers) {
 		var self = this;
@@ -483,7 +590,9 @@ return view.extend({
 			st.running = status.running;
 			st.enabled = status.enabled;
 
-			if (!status.running) {
+			return self.loadConfig();
+		}).then(function () {
+			if (!st.running) {
 				st.node = null;
 				st.networks = [];
 				st.error = '';
@@ -494,7 +603,7 @@ return view.extend({
 
 			return cliJson('info').then(function (info) {
 				st.node = info.data || null;
-				st.error = info.ok ? '' : (info.error || _('ZeroTier CLI is not answering.'));
+				st.error = info.ok ? '' : (info.error || 'zerotier-cli не отвечает.');
 
 				return cliJson('listnetworks');
 			}).then(function (nets) {
@@ -517,7 +626,7 @@ return view.extend({
 		var self = this;
 
 		if (!this.state.running) {
-			dom.content(this.peersBox, E('p', { class: 'zt-empty' }, _('ZeroTier is stopped.')));
+			dom.content(this.peersBox, E('p', { class: 'zt-empty' }, 'ZeroTier остановлен.'));
 			return Promise.resolve();
 		}
 
@@ -526,36 +635,60 @@ return view.extend({
 		});
 	},
 
-	/* ---------- actions ---------- */
+	/* ---------- действия ---------- */
 
 	serviceAction(action) {
 		var self = this;
 
-		return execOpts(INIT, [ action ]).then(function (res) {
-			if (res.code !== 0)
-				throw new Error(((res.stderr || res.stdout) || _('The init script failed.')).trim());
+		/* Этот init-скрипт не стартует, пока в /etc/config/zerotier не стоит
+		 * enabled=1, поэтому «Запустить» и «Перезапустить» выставляют флаг. */
+		var prepare = (action === 'start' || action === 'restart')
+			? this.setGlobal('enabled', 1)
+			: Promise.resolve();
 
-			return new Promise(function (resolve) { setTimeout(resolve, 900); });
+		return prepare.then(function () {
+			return execOpts(INIT, [ action ]);
+		}).then(function (res) {
+			if (res.code !== 0)
+				throw new Error(((res.stderr || res.stdout) || 'Init-скрипт завершился с ошибкой.').trim());
+
+			return new Promise(function (resolve) { setTimeout(resolve, 1500); });
 		}).then(function () {
-			notify(_('ZeroTier: %s requested.').format(action), 'info');
+			notify('ZeroTier: ' + ACTION_NAMES[action] + '.', 'info');
 			return self.refresh(true);
 		});
 	},
 
 	toggleBoot() {
 		var self = this;
-		var action = this.state.enabled ? 'disable' : 'enable';
+		var enable = !this.state.enabled;
 
-		return execOpts(INIT, [ action ]).then(function (res) {
+		return this.setGlobal('enabled', enable ? 1 : 0).then(function () {
+			return execOpts(INIT, [ enable ? 'enable' : 'disable' ]);
+		}).then(function (res) {
 			if (res.code !== 0)
-				throw new Error(((res.stderr || res.stdout) || _('The init script failed.')).trim());
+				throw new Error(((res.stderr || res.stdout) || 'Init-скрипт завершился с ошибкой.').trim());
 
-			notify(action === 'enable'
-				? _('ZeroTier will start on boot.')
-				: _('ZeroTier will not start on boot.'), 'info');
+			notify(enable
+				? 'ZeroTier будет запускаться при загрузке.'
+				: 'ZeroTier больше не будет запускаться при загрузке.', 'info');
 
 			return self.refresh(false);
 		});
+	},
+
+	setGlobal(opt, value) {
+		var self = this;
+		var global = this.globalSection();
+
+		var create = global
+			? Promise.resolve()
+			: uciSet(CONF + '.global', 'zerotier');
+
+		return create
+			.then(function () { return uciSet(CONF + '.global.' + opt, value); })
+			.then(uciCommit)
+			.then(function () { return self.loadConfig(); });
 	},
 
 	joinNetwork(input) {
@@ -563,36 +696,39 @@ return view.extend({
 		var nwid = String(input.value || '').trim().toLowerCase();
 
 		if (!/^[0-9a-f]{16}$/.test(nwid)) {
-			notify(_('A network ID is 16 hex characters, e.g. 8056c2e21c000001.'), 'error');
+			notify('ID сети — 16 hex-символов, например 8056c2e21c000001.', 'error');
 			input.focus();
 			return Promise.resolve();
 		}
 
-		if (findNetwork(nwid)) {
-			notify(_('This network is already in the list.'), 'warning');
+		if (this.findNetwork(nwid)) {
+			notify('Эта сеть уже есть в списке.', 'warning');
 			return Promise.resolve();
 		}
 
-		var section = uci.add(CONF, 'network');
+		return uciRun([ 'add', CONF, 'network' ]).then(function (section) {
+			var base = CONF + '.' + section;
 
-		uci.set(CONF, section, 'id', nwid);
-		uci.set(CONF, section, 'allow_managed', '1');
-		uci.set(CONF, section, 'allow_global', '0');
-		uci.set(CONF, section, 'allow_default', '0');
-		uci.set(CONF, section, 'allow_dns', '0');
-
-		return saveConfig().then(function () {
+			return uciSet(base + '.id', nwid)
+				.then(function () { return uciSet(base + '.allow_managed', '1'); })
+				.then(function () { return uciSet(base + '.allow_global', '0'); })
+				.then(function () { return uciSet(base + '.allow_default', '0'); })
+				.then(function () { return uciSet(base + '.allow_dns', '0'); })
+				.then(uciCommit);
+		}).then(function () {
+			return self.loadConfig();
+		}).then(function () {
 			if (!self.state.running) {
-				notify(_('Saved. %s will be joined when ZeroTier starts.').format(shortId(nwid)), 'info');
-				return self.refresh(false);
+				notify('Сохранено. Подключение к ' + shortId(nwid) + ' произойдёт при запуске ZeroTier.', 'info');
+				return self.refresh(true);
 			}
 
 			return cliRun('join', [ nwid ]).then(function (res) {
 				if (!res.ok && !/already/i.test(res.message))
-					throw new Error(res.message || _('Join failed.'));
+					throw new Error(res.message || 'Не удалось подключиться к сети.');
 
 				input.value = '';
-				notify(_('Joined %s.').format(shortId(nwid)), 'info');
+				notify('Подключено к ' + shortId(nwid) + '.', 'info');
 				return new Promise(function (resolve) { setTimeout(resolve, 1200); });
 			}).then(function () {
 				return self.refresh(true);
@@ -603,15 +739,13 @@ return view.extend({
 	leaveNetwork(nwid, name) {
 		var self = this;
 
-		var body = E('div', {}, [
-			E('p', {}, _('Leave the network %s (%s)?').format(name || _('(unnamed)'), nwid)),
-			E('p', { class: 'zt-hint' }, _('The entry is also removed from /etc/config/zerotier.'))
-		]);
-
-		ui.showModal(_('Leave network'), [
-			body,
+		ui.showModal('Выйти из сети', [
+			E('div', {}, [
+				E('p', {}, 'Выйти из сети ' + (name || '(без имени)') + ' (' + nwid + ')?'),
+				E('p', { class: 'zt-hint' }, 'Запись также удаляется из /etc/config/zerotier.')
+			]),
 			E('div', { class: 'right' }, [
-				E('button', { class: 'btn', click: ui.hideModal }, _('Cancel')),
+				E('button', { class: 'btn', click: ui.hideModal }, 'Отмена'),
 				' ',
 				E('button', {
 					class: 'cbi-button cbi-button-negative',
@@ -619,17 +753,19 @@ return view.extend({
 						ev.preventDefault();
 						ui.hideModal();
 
-						var section = findNetwork(nwid);
+						var section = self.findNetwork(nwid);
 
 						Promise.resolve(self.state.running ? cliRun('leave', [ nwid ]) : null)
 							.then(function () {
-								if (section)
-									uci.remove(CONF, section['.name']);
+								if (!section)
+									return null;
 
-								return saveConfig();
+								return uciRun([ 'delete', CONF + '.' + section.name ]);
 							})
+							.then(uciCommit)
+							.then(function () { return self.loadConfig(); })
 							.then(function () {
-								notify(_('Left %s.').format(shortId(nwid)), 'info');
+								notify('Вышли из ' + shortId(nwid) + '.', 'info');
 								return new Promise(function (resolve) { setTimeout(resolve, 900); });
 							})
 							.then(function () {
@@ -639,54 +775,52 @@ return view.extend({
 								notify(String((err && err.message) || err), 'error');
 							});
 					}
-				}, _('Leave'))
+				}, 'Выйти')
 			])
 		]);
 	},
 
 	setFlag(nwid, uciKey, cliKey, value, box) {
 		var self = this;
-		var section = findNetwork(nwid);
+		var section = this.findNetwork(nwid);
 
 		if (!section) {
-			notify(_('Network %s is not in /etc/config/zerotier — set it there first.').format(shortId(nwid)), 'warning');
+			notify('Сети ' + shortId(nwid) + ' нет в /etc/config/zerotier — сначала добавь её туда.', 'warning');
 			box.checked = !value;
 			return Promise.resolve();
 		}
 
-		uci.set(CONF, section['.name'], uciKey, value ? '1' : '0');
+		return uciSet(CONF + '.' + section.name + '.' + uciKey, value ? '1' : '0')
+			.then(uciCommit)
+			.then(function () { return self.loadConfig(); })
+			.then(function () {
+				if (!self.state.running)
+					return null;
 
-		return saveConfig().then(function () {
-			if (!self.state.running)
-				return null;
+				return cliRun('set', [ nwid, cliKey + '=' + (value ? '1' : '0') ]);
+			})
+			.then(function (res) {
+				if (res && !res.ok)
+					throw new Error(res.message || 'Настройка не применилась.');
 
-			return cliRun('set', [ nwid, cliKey + '=' + (value ? '1' : '0') ]);
-		}).then(function (res) {
-			if (res && !res.ok)
-				throw new Error(res.message || _('The setting was not applied.'));
-
-			notify(_('%s: %s').format(cliKey, value ? _('on') : _('off')), 'info');
-		}).catch(function (err) {
-			notify(String((err && err.message) || err), 'error');
-			box.checked = !value;
-		});
+				notify(cliKey + ': ' + (value ? 'включено' : 'выключено'), 'info');
+			})
+			.catch(function (err) {
+				notify(String((err && err.message) || err), 'error');
+				box.checked = !value;
+			});
 	},
 
 	applySettings() {
 		var port = parseInt((document.getElementById('zt-port') || {}).value, 10);
 
 		if (!(port >= 1024 && port <= 65535)) {
-			notify(_('Port must be between 1024 and 65535.'), 'error');
+			notify('Порт должен быть от 1024 до 65535.', 'error');
 			return Promise.resolve();
 		}
 
-		var section = globalSection();
-		var name = section ? section['.name'] : uci.add(CONF, 'zerotier', 'global');
-
-		uci.set(CONF, name, 'port', String(port));
-
-		return saveConfig().then(function () {
-			notify(_('Saved. Restart ZeroTier to use port %d.').format(port), 'info');
+		return this.setGlobal('port', port).then(function () {
+			notify('Сохранено. Перезапусти ZeroTier, чтобы использовать порт ' + port + '.', 'info');
 		});
 	},
 

@@ -20,13 +20,13 @@
 
 ```sh
 cp luci-app-zerotier.rsa.pub /etc/apk/keys/
-apk add --allow-untrusted luci-app-zerotier-2026.11.28-r1.apk
+apk add --allow-untrusted luci-app-zerotier-2026.11.28-r2.apk
 ```
 
 ## Установка (OpenWrt 24.10 и старше / opkg)
 
 ```sh
-opkg install luci-app-zerotier_2026.11.28-r1_all.ipk
+opkg install luci-app-zerotier_2026.11.28-r2_all.ipk
 ```
 
 После установки: **VPN → ZeroTier**. Пакет `zerotier` ставится как зависимость
@@ -58,7 +58,7 @@ Init-скрипт собирает `/var/lib/zerotier-one` из этого ко�
 ## Сборка пакетов без SDK
 
 ```sh
-python3 scripts/build-packages.py --version 2026.11.28-r1
+python3 scripts/build-packages.py --version 2026.11.28-r2
 ```
 
 Результат в `dist/`: `.ipk`, `.apk` и `luci-app-zerotier.rsa.pub`.
