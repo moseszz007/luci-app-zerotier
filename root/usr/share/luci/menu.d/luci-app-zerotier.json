@@ -1,0 +1,13 @@
+{
+	"admin/vpn/zerotier": {
+		"title": "ZeroTier",
+		"order": 30,
+		"action": {
+			"type": "view",
+			"path": "zerotier/overview"
+		},
+		"depends": {
+			"acl": [ "luci-app-zerotier" ]
+		}
+	}
+}

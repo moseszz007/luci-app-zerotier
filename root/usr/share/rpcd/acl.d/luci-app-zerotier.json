@@ -1,0 +1,23 @@
+{
+	"luci-app-zerotier": {
+		"description": "Grant access to the ZeroTier control panel",
+		"read": {
+			"ubus": {
+				"service": [ "list" ]
+			},
+			"uci": [ "zerotier" ]
+		},
+		"write": {
+			"ubus": {
+				"file": [ "exec" ],
+				"service": [ "restart", "event" ]
+			},
+			"uci": [ "zerotier" ],
+			"file": {
+				"/usr/bin/zerotier-cli": [ "exec" ],
+				"/usr/sbin/zerotier-cli": [ "exec" ],
+				"/etc/init.d/zerotier": [ "exec" ]
+			}
+		}
+	}
+}
