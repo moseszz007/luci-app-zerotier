@@ -15,7 +15,7 @@
 - **Settings** — UDP-порт (по умолчанию 9993).
 - **Peers** — адрес, роль (PLANET / MOON / LEAF), версия, задержка, путь.
 - **Доступ к веб-интерфейсу через ZeroTier** — одна кнопка: создаёт правило
-  фаервола `Allow-LuCI-ZeroTier` (TCP 80 и 443 на интерфейсе `zt+`), применяет
+  фаервола `Allow-LuCI-ZeroTier` (TCP 80 и 443 на интерфейсе `zt*`), применяет
   его через `/etc/init.d/firewall reload` и показывает адрес вида
   `http://10.x.x.x/`, по которому LuCI открывается из ZeroTier-сети.
   Повторное нажатие правило удаляет. uhttpd в OpenWrt и так слушает
@@ -26,13 +26,13 @@
 
 ```sh
 cp luci-app-zerotier.rsa.pub /etc/apk/keys/
-apk add --allow-untrusted luci-app-zerotier-2026.11.28-r3.apk
+apk add --allow-untrusted luci-app-zerotier-2026.11.28-r4.apk
 ```
 
 ## Установка (OpenWrt 24.10 и старше / opkg)
 
 ```sh
-opkg install luci-app-zerotier_2026.11.28-r3_all.ipk
+opkg install luci-app-zerotier_2026.11.28-r4_all.ipk
 ```
 
 После установки: **VPN → ZeroTier**. Пакет `zerotier` ставится как зависимость
@@ -64,7 +64,7 @@ Init-скрипт собирает `/var/lib/zerotier-one` из этого ко�
 ## Сборка пакетов без SDK
 
 ```sh
-python3 scripts/build-packages.py --version 2026.11.28-r3
+python3 scripts/build-packages.py --version 2026.11.28-r4
 ```
 
 Результат в `dist/`: `.ipk`, `.apk` и `luci-app-zerotier.rsa.pub`.

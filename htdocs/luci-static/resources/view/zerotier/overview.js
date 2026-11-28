@@ -161,6 +161,9 @@ function parseUciShow(text, conf) {
 const FW_RULE = 'luci_zerotier';
 const FW_RULE_NAME = 'Allow-LuCI-ZeroTier';
 const FW_PORTS = '80 443';
+/* В nftables шаблон интерфейса — это '*', а не iptables-ный '+'.
+ * fw4 передаёт device в nft как есть, поэтому 'zt+' не совпадал никогда. */
+const FW_DEVICE = 'zt*';
 
 function isTrue(value) {
 	return value == 1 || value === true || value === '1' || value === 'true';
@@ -241,6 +244,15 @@ return view.extend({
 			self.fwSections = parseUciShow(res[1].code === 0 ? res[1].stdout : '', 'firewall');
 			return self.sections;
 		});
+	},
+
+	firewallState: function () {
+		var rule = this.firewallRule();
+
+		if (!rule)
+			return 'off';
+
+		return (String(rule.opts.device || '') === FW_DEVICE) ? 'on' : 'stale';
 	},
 
 	firewallRule: function () {
@@ -373,7 +385,7 @@ return view.extend({
 			E('div', { class: 'zt-card' }, [
 				E('div', { class: 'zt-card-head' }, [
 					E('h3', {}, 'Доступ к веб-интерфейсу через ZeroTier'),
-					E('span', { class: 'zt-hint' }, 'TCP 80 и 443 на интерфейсе zt+')
+					E('span', { class: 'zt-hint' }, 'TCP 80 и 443 на интерфейсе zt*')
 				]),
 				this.firewallBox
 			]),
@@ -614,23 +626,49 @@ return view.extend({
 
 	renderFirewall() {
 		var self = this;
-		var rule = this.firewallRule();
+		var state = this.firewallState();
 		var addrs = this.zerotierAddresses();
+		var ifaces = this.zerotierInterfaces();
 
-		var hint = addrs.length
-			? E('div', { class: 'zt-hint' }, 'Адрес для входа: ' +
-				addrs.map(function (a) { return 'http://' + a + '/'; }).join(', '))
-			: E('div', { class: 'zt-hint' }, 'Адрес появится, когда ZeroTier запущен и сеть выдала IP.');
+		var status = state === 'on' ? badge('разрешено', 'good')
+			: (state === 'stale' ? badge('настроено неверно — нажми «Исправить»', 'warn')
+				: badge('запрещено', 'muted'));
+
+		var label = state === 'on' ? 'Запретить'
+			: (state === 'stale' ? 'Исправить' : 'Разрешить');
+
+		var cls = state === 'on' ? 'cbi-button-reset' : 'cbi-button-apply';
+
+		var lines = [];
+
+		if (addrs.length)
+			lines.push(E('div', { class: 'zt-hint' }, 'Адрес для входа: ' +
+				addrs.map(function (a) { return 'http://' + a + '/'; }).join(', ')));
+		else
+			lines.push(E('div', { class: 'zt-hint' }, 'Адрес появится, когда ZeroTier запущен и сеть выдала IP.'));
+
+		if (ifaces.length)
+			lines.push(E('div', { class: 'zt-hint' }, 'Интерфейс: ' + ifaces.join(', ') + ' (правило: ' + FW_DEVICE + ')'));
 
 		dom.content(this.firewallBox, E('div', {}, [
 			E('div', { class: 'zt-field' }, [
-				rule ? badge('разрешено', 'good') : badge('запрещено', 'muted'),
-				this.button(rule ? 'Запретить' : 'Разрешить',
-					rule ? 'cbi-button-reset' : 'cbi-button-apply',
-					function () { return self.toggleFirewall(); })
-			]),
-			hint
-		]));
+				status,
+				this.button(label, cls, function () { return self.toggleFirewall(); })
+			])
+		].concat(lines)));
+	},
+
+	zerotierInterfaces: function () {
+		var out = [];
+
+		(this.state.networks || []).forEach(function (net) {
+			var dev = net.portDeviceName;
+
+			if (dev && out.indexOf(dev) < 0)
+				out.push(dev);
+		});
+
+		return out;
 	},
 
 	zerotierAddresses() {
@@ -899,20 +937,22 @@ return view.extend({
 	toggleFirewall() {
 		var self = this;
 		var rule = this.firewallRule();
+		var state = this.firewallState();
 		var addrs = this.zerotierAddresses();
+		var target = (state === 'stale' && rule) ? rule.name : FW_RULE;
 		var task;
 
-		if (rule) {
+		if (state === 'on') {
 			task = uciRun([ 'delete', 'firewall.' + rule.name ]);
 		}
 		else {
-			task = uciRun([ 'set', 'firewall.' + FW_RULE + '=rule' ])
-				.then(function () { return uciSet('firewall.' + FW_RULE + '.name', FW_RULE_NAME); })
-				.then(function () { return uciSet('firewall.' + FW_RULE + '.src', '*'); })
-				.then(function () { return uciSet('firewall.' + FW_RULE + '.device', 'zt+'); })
-				.then(function () { return uciSet('firewall.' + FW_RULE + '.proto', 'tcp'); })
-				.then(function () { return uciSet('firewall.' + FW_RULE + '.dest_port', FW_PORTS); })
-				.then(function () { return uciSet('firewall.' + FW_RULE + '.target', 'ACCEPT'); });
+			task = uciRun([ 'set', 'firewall.' + target + '=rule' ])
+				.then(function () { return uciSet('firewall.' + target + '.name', FW_RULE_NAME); })
+				.then(function () { return uciSet('firewall.' + target + '.src', '*'); })
+				.then(function () { return uciSet('firewall.' + target + '.device', FW_DEVICE); })
+				.then(function () { return uciSet('firewall.' + target + '.proto', 'tcp'); })
+				.then(function () { return uciSet('firewall.' + target + '.dest_port', FW_PORTS); })
+				.then(function () { return uciSet('firewall.' + target + '.target', 'ACCEPT'); });
 		}
 
 		return task
@@ -920,9 +960,9 @@ return view.extend({
 			.then(function () { return self.reloadFirewall(); })
 			.then(function () { return self.loadConfig(); })
 			.then(function () {
-				notify(rule
+				notify(state === 'on'
 					? 'Доступ к веб-интерфейсу через ZeroTier закрыт.'
-					: 'Доступ открыт: TCP 80/443 на zt+' +
+					: 'Доступ открыт: TCP 80/443 на ' + FW_DEVICE +
 						(addrs.length ? ' — ' + addrs.map(function (a) { return 'http://' + a + '/'; }).join(', ') : ''),
 					'info');
 
