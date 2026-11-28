@@ -120,7 +120,8 @@ function unquote(value) {
 	return v;
 }
 
-function parseUciShow(text) {
+function parseUciShow(text, conf) {
+	var config = conf || CONF;
 	var map = {};
 
 	String(text || '').split('\n').forEach(function (line) {
@@ -138,7 +139,7 @@ function parseUciShow(text) {
 		var value = line.substring(eq + 1);
 		var parts = path.split('.');
 
-		if (parts.length < 2 || parts[0] !== CONF)
+		if (parts.length < 2 || parts[0] !== config)
 			return;
 
 		var section = parts[1];
@@ -155,6 +156,11 @@ function parseUciShow(text) {
 
 	return Object.keys(map).map(function (name) { return map[name]; });
 }
+
+/* Правило фаервола, которое открывает LuCI через ZeroTier. */
+const FW_RULE = 'luci_zerotier';
+const FW_RULE_NAME = 'Allow-LuCI-ZeroTier';
+const FW_PORTS = '80 443';
 
 function isTrue(value) {
 	return value == 1 || value === true || value === '1' || value === 'true';
@@ -227,10 +233,28 @@ return view.extend({
 	loadConfig: function () {
 		var self = this;
 
-		return withTimeout(execOpts(UCI, [ '-q', 'show', CONF ]), 8000, { code: -1, stdout: '', stderr: '' }).then(function (res) {
-			self.sections = parseUciShow(res.code === 0 ? res.stdout : '');
+		return Promise.all([
+			withTimeout(execOpts(UCI, [ '-q', 'show', CONF ]), 8000, { code: -1, stdout: '' }),
+			withTimeout(execOpts(UCI, [ '-q', 'show', 'firewall' ]), 8000, { code: -1, stdout: '' })
+		]).then(function (res) {
+			self.sections = parseUciShow(res[0].code === 0 ? res[0].stdout : '', CONF);
+			self.fwSections = parseUciShow(res[1].code === 0 ? res[1].stdout : '', 'firewall');
 			return self.sections;
 		});
+	},
+
+	firewallRule: function () {
+		var list = this.fwSections || [];
+
+		for (var i = 0; i < list.length; i++) {
+			if (list[i].name === FW_RULE)
+				return list[i];
+
+			if (list[i].type === 'rule' && list[i].opts.name === FW_RULE_NAME)
+				return list[i];
+		}
+
+		return null;
 	},
 
 	globalSection: function () {
@@ -274,6 +298,7 @@ return view.extend({
 		this.statusBox = E('div', { class: 'zt-status' }, E('em', {}, 'Читаю состояние ZeroTier…'));
 		this.networksBox = E('div', { class: 'zt-networks' }, E('em', {}, '…'));
 		this.peersBox = E('div', { class: 'zt-peers' }, E('em', {}, '…'));
+		this.firewallBox = E('div', { class: 'zt-firewall' }, E('em', {}, '…'));
 		this.nodeIdBox = E('div', { class: 'zt-nodeid' }, '');
 
 		var joinInput = E('input', {
@@ -347,6 +372,14 @@ return view.extend({
 
 			E('div', { class: 'zt-card' }, [
 				E('div', { class: 'zt-card-head' }, [
+					E('h3', {}, 'Доступ к веб-интерфейсу через ZeroTier'),
+					E('span', { class: 'zt-hint' }, 'TCP 80 и 443 на интерфейсе zt+')
+				]),
+				this.firewallBox
+			]),
+
+			E('div', { class: 'zt-card' }, [
+				E('div', { class: 'zt-card-head' }, [
 					E('h3', {}, 'Пиры'),
 					this.button('Обновить', 'cbi-button-neutral', function () { return self.loadPeers(); })
 				]),
@@ -386,6 +419,7 @@ return view.extend({
 
 		this.renderStatus();
 		this.renderNetworks();
+		this.renderFirewall();
 
 		poll.add(L.bind(function () {
 			if (this.state.busy)
@@ -578,6 +612,42 @@ return view.extend({
 		]));
 	},
 
+	renderFirewall() {
+		var self = this;
+		var rule = this.firewallRule();
+		var addrs = this.zerotierAddresses();
+
+		var hint = addrs.length
+			? E('div', { class: 'zt-hint' }, 'Адрес для входа: ' +
+				addrs.map(function (a) { return 'http://' + a + '/'; }).join(', '))
+			: E('div', { class: 'zt-hint' }, 'Адрес появится, когда ZeroTier запущен и сеть выдала IP.');
+
+		dom.content(this.firewallBox, E('div', {}, [
+			E('div', { class: 'zt-field' }, [
+				rule ? badge('разрешено', 'good') : badge('запрещено', 'muted'),
+				this.button(rule ? 'Запретить' : 'Разрешить',
+					rule ? 'cbi-button-reset' : 'cbi-button-apply',
+					function () { return self.toggleFirewall(); })
+			]),
+			hint
+		]));
+	},
+
+	zerotierAddresses() {
+		var out = [];
+
+		(this.state.networks || []).forEach(function (net) {
+			(net.assignedAddresses || []).forEach(function (a) {
+				var ip = String(a).split('/')[0];
+
+				if (ip && out.indexOf(ip) < 0)
+					out.push(ip);
+			});
+		});
+
+		return out;
+	},
+
 	/* ---------- данные ---------- */
 
 	refresh(withPeers) {
@@ -598,6 +668,7 @@ return view.extend({
 				st.error = '';
 				self.renderStatus();
 				self.renderNetworks();
+				self.renderFirewall();
 				return;
 			}
 
@@ -610,6 +681,7 @@ return view.extend({
 				st.networks = (nets && nets.data) || [];
 				self.renderStatus();
 				self.renderNetworks();
+				self.renderFirewall();
 
 				if (withPeers)
 					return self.loadPeers();
@@ -821,6 +893,49 @@ return view.extend({
 
 		return this.setGlobal('port', port).then(function () {
 			notify('Сохранено. Перезапусти ZeroTier, чтобы использовать порт ' + port + '.', 'info');
+		});
+	},
+
+	toggleFirewall() {
+		var self = this;
+		var rule = this.firewallRule();
+		var addrs = this.zerotierAddresses();
+		var task;
+
+		if (rule) {
+			task = uciRun([ 'delete', 'firewall.' + rule.name ]);
+		}
+		else {
+			task = uciRun([ 'set', 'firewall.' + FW_RULE + '=rule' ])
+				.then(function () { return uciSet('firewall.' + FW_RULE + '.name', FW_RULE_NAME); })
+				.then(function () { return uciSet('firewall.' + FW_RULE + '.src', '*'); })
+				.then(function () { return uciSet('firewall.' + FW_RULE + '.device', 'zt+'); })
+				.then(function () { return uciSet('firewall.' + FW_RULE + '.proto', 'tcp'); })
+				.then(function () { return uciSet('firewall.' + FW_RULE + '.dest_port', FW_PORTS); })
+				.then(function () { return uciSet('firewall.' + FW_RULE + '.target', 'ACCEPT'); });
+		}
+
+		return task
+			.then(function () { return uciRun([ 'commit', 'firewall' ]); })
+			.then(function () { return self.reloadFirewall(); })
+			.then(function () { return self.loadConfig(); })
+			.then(function () {
+				notify(rule
+					? 'Доступ к веб-интерфейсу через ZeroTier закрыт.'
+					: 'Доступ открыт: TCP 80/443 на zt+' +
+						(addrs.length ? ' — ' + addrs.map(function (a) { return 'http://' + a + '/'; }).join(', ') : ''),
+					'info');
+
+				return self.refresh(false);
+			});
+	},
+
+	reloadFirewall() {
+		return execOpts('/etc/init.d/firewall', [ 'reload' ]).then(function (res) {
+			if (res.code !== 0)
+				throw new Error(((res.stderr || res.stdout) || 'Не удалось применить правила фаервола.').trim());
+
+			return res;
 		});
 	},
 

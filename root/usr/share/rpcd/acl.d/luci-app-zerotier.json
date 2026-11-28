@@ -17,6 +17,7 @@
 				"/usr/bin/zerotier-cli": [ "exec" ],
 				"/usr/sbin/zerotier-cli": [ "exec" ],
 				"/etc/init.d/zerotier": [ "exec" ],
+				"/etc/init.d/firewall": [ "exec" ],
 				"/sbin/uci": [ "exec" ]
 			}
 		}
