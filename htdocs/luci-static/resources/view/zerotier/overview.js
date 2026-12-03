@@ -165,8 +165,68 @@ const FW_PORTS = '80 443';
  * fw4 передаёт device в nft как есть, поэтому 'zt+' не совпадал никогда. */
 const FW_DEVICE = 'zt*';
 
+/* Зона, которая делает роутер шлюзом между LAN и ZeroTier. */
+const GW_ZONE = 'zerotier';
+const GW_ZONE_NAME = 'zerotier';
+const GW_FWD_LAN = 'zerotier_lan';
+const GW_FWD_ZT = 'zerotier_zt';
+
 function isTrue(value) {
 	return value == 1 || value === true || value === '1' || value === 'true';
+}
+
+/* ---------- IPv4 ---------- */
+
+function maskBits(mask) {
+	var parts = String(mask || '').split('.');
+	var bits = 0;
+
+	if (parts.length !== 4)
+		return 24;
+
+	for (var i = 0; i < 4; i++) {
+		var b = parseInt(parts[i], 10);
+
+		if (!(b >= 0 && b <= 255))
+			return 24;
+
+		for (var j = 7; j >= 0; j--) {
+			if ((b & (1 << j)) === 0)
+				return bits;
+
+			bits++;
+		}
+	}
+
+	return bits;
+}
+
+function ipv4ToInt(ip) {
+	var p = String(ip).split('.');
+
+	return (((parseInt(p[0], 10) || 0) << 24) >>> 0)
+		+ (((parseInt(p[1], 10) || 0) << 16) >>> 0)
+		+ (((parseInt(p[2], 10) || 0) << 8) >>> 0)
+		+ (parseInt(p[3], 10) || 0);
+}
+
+function intToIpv4(value) {
+	return [
+		(value >>> 24) & 255,
+		(value >>> 16) & 255,
+		(value >>> 8) & 255,
+		value & 255
+	].join('.');
+}
+
+function ipv4Cidr(ip, mask) {
+	if (!/^(\d{1,3}\.){3}\d{1,3}$/.test(String(ip || '')))
+		return null;
+
+	var bits = maskBits(mask);
+	var m = (bits === 0) ? 0 : (0xffffffff << (32 - bits)) >>> 0;
+
+	return intToIpv4((ipv4ToInt(ip) & m) >>> 0) + '/' + bits;
 }
 
 /* ---------- вспомогательное ---------- */
@@ -238,10 +298,12 @@ return view.extend({
 
 		return Promise.all([
 			withTimeout(execOpts(UCI, [ '-q', 'show', CONF ]), 8000, { code: -1, stdout: '' }),
-			withTimeout(execOpts(UCI, [ '-q', 'show', 'firewall' ]), 8000, { code: -1, stdout: '' })
+			withTimeout(execOpts(UCI, [ '-q', 'show', 'firewall' ]), 8000, { code: -1, stdout: '' }),
+			withTimeout(execOpts(UCI, [ '-q', 'show', 'network' ]), 8000, { code: -1, stdout: '' })
 		]).then(function (res) {
 			self.sections = parseUciShow(res[0].code === 0 ? res[0].stdout : '', CONF);
 			self.fwSections = parseUciShow(res[1].code === 0 ? res[1].stdout : '', 'firewall');
+			self.netSections = parseUciShow(res[2].code === 0 ? res[2].stdout : '', 'network');
 			return self.sections;
 		});
 	},
@@ -295,6 +357,86 @@ return view.extend({
 		return null;
 	},
 
+	/* ---------- шлюз LAN ↔ ZeroTier ---------- */
+
+	uniqueFwName: function (base) {
+		var list = this.fwSections || [];
+		var used = {};
+
+		list.forEach(function (s) { used[s.name] = true; });
+
+		if (!used[base])
+			return base;
+
+		for (var i = 2; i < 100; i++)
+			if (!used[base + '_' + i])
+				return base + '_' + i;
+
+		return base + '_' + Date.now();
+	},
+
+	gatewayZone: function () {
+		var list = this.fwSections || [];
+
+		for (var i = 0; i < list.length; i++) {
+			var s = list[i];
+
+			if (s.type !== 'zone')
+				continue;
+
+			if (s.name === GW_ZONE || s.opts.name === GW_ZONE_NAME ||
+				String(s.opts.device || '') === FW_DEVICE)
+				return s;
+		}
+
+		return null;
+	},
+
+	gatewayForward: function (src, dest) {
+		var list = this.fwSections || [];
+
+		for (var i = 0; i < list.length; i++) {
+			var s = list[i];
+
+			if (s.type === 'forwarding' && s.opts.src === src && s.opts.dest === dest)
+				return s;
+		}
+
+		return null;
+	},
+
+	gatewayState: function () {
+		var zone = this.gatewayZone();
+		var name = (zone && zone.opts.name) || GW_ZONE_NAME;
+		var lan = this.gatewayForward('lan', name);
+		var zt = this.gatewayForward(name, 'lan');
+
+		if (lan && zt)
+			return 'on';
+
+		if (lan || zt)
+			return 'partial';
+
+		return 'off';
+	},
+
+	/* Подсети LAN, для которых в контроллере нужен маршрут на этот узел. */
+	lanSubnets: function () {
+		var out = [];
+
+		(this.netSections || []).forEach(function (s) {
+			if (s.type !== 'interface' || s.name !== 'lan' || !s.opts.ipaddr)
+				return;
+
+			var cidr = ipv4Cidr(s.opts.ipaddr, s.opts.netmask || '255.255.255.0');
+
+			if (cidr && out.indexOf(cidr) < 0)
+				out.push(cidr);
+		});
+
+		return out;
+	},
+
 	render: function (status) {
 		var self = this;
 
@@ -311,6 +453,7 @@ return view.extend({
 		this.networksBox = E('div', { class: 'zt-networks' }, E('em', {}, '…'));
 		this.peersBox = E('div', { class: 'zt-peers' }, E('em', {}, '…'));
 		this.firewallBox = E('div', { class: 'zt-firewall' }, E('em', {}, '…'));
+		this.gatewayBox = E('div', { class: 'zt-gateway' }, E('em', {}, '…'));
 		this.nodeIdBox = E('div', { class: 'zt-nodeid' }, '');
 
 		var joinInput = E('input', {
@@ -361,6 +504,14 @@ return view.extend({
 					this.button('Обновить', 'cbi-button-neutral', function () { return self.refresh(true); })
 				]),
 				this.networksBox
+			]),
+
+			E('div', { class: 'zt-card' }, [
+				E('div', { class: 'zt-card-head' }, [
+					E('h3', {}, 'Роутер — полноправный участник сети'),
+					E('span', { class: 'zt-hint' }, 'LAN ↔ ZeroTier без клиента на устройствах')
+				]),
+				this.gatewayBox
 			]),
 
 			E('div', { class: 'zt-card' }, [
@@ -431,6 +582,7 @@ return view.extend({
 
 		this.renderStatus();
 		this.renderNetworks();
+		this.renderGateway();
 		this.renderFirewall();
 
 		poll.add(L.bind(function () {
@@ -624,6 +776,48 @@ return view.extend({
 		]));
 	},
 
+	renderGateway() {
+		var self = this;
+		var state = this.gatewayState();
+		var addrs = this.zerotierAddresses();
+		var lans = this.lanSubnets();
+
+		var status = state === 'on' ? badge('включено', 'good')
+			: (state === 'partial' ? badge('настроено неполно — нажми «Исправить»', 'warn')
+				: badge('выключено', 'muted'));
+
+		var label = state === 'on' ? 'Выключить'
+			: (state === 'partial' ? 'Исправить' : 'Включить');
+
+		var cls = state === 'on' ? 'cbi-button-reset' : 'cbi-button-apply';
+
+		var lines = [
+			E('div', { class: 'zt-hint' },
+				'Устройства из локальной сети выходят в ZeroTier через этот роутер — клиент на телефоне, ТВ и ноутбуке не нужен.'),
+			E('div', { class: 'zt-hint' },
+				'Создаётся зона фаервола zt* с masquerade, форвардингом LAN ↔ ZeroTier и MSS-clamp; ' +
+				'у подключённых сетей включается «IP управляемой сети», чтобы роутер знал маршруты ZeroTier.')
+		];
+
+		if (lans.length && addrs.length) {
+			lines.push(E('div', { class: 'zt-hint' },
+				'Обратно, из ZeroTier в LAN: в контроллере добавь маршрут ' +
+				lans.map(function (l) { return l + ' via ' + addrs[0]; }).join(', ') +
+				'. Узел всё равно нужно авторизовать в контроллере.'));
+		}
+		else {
+			lines.push(E('div', { class: 'zt-hint' },
+				'Обратно, из ZeroTier в LAN: добавь в контроллере маршрут на подсеть LAN через адрес этого узла в ZeroTier.'));
+		}
+
+		dom.content(this.gatewayBox, E('div', {}, [
+			E('div', { class: 'zt-field' }, [
+				status,
+				this.button(label, cls, function () { return self.toggleGateway(); })
+			])
+		].concat(lines)));
+	},
+
 	renderFirewall() {
 		var self = this;
 		var state = this.firewallState();
@@ -706,6 +900,7 @@ return view.extend({
 				st.error = '';
 				self.renderStatus();
 				self.renderNetworks();
+				self.renderGateway();
 				self.renderFirewall();
 				return;
 			}
@@ -719,6 +914,7 @@ return view.extend({
 				st.networks = (nets && nets.data) || [];
 				self.renderStatus();
 				self.renderNetworks();
+				self.renderGateway();
 				self.renderFirewall();
 
 				if (withPeers)
@@ -977,6 +1173,137 @@ return view.extend({
 
 			return res;
 		});
+	},
+
+	/* ---------- шлюз LAN ↔ ZeroTier ---------- */
+
+	toggleGateway() {
+		return (this.gatewayState() === 'on') ? this.disableGateway() : this.enableGateway();
+	},
+
+	enableGateway() {
+		var self = this;
+		var zone = this.gatewayZone();
+		var zoneName = (zone && zone.opts.name) || GW_ZONE_NAME;
+		var section = zone ? zone.name : this.uniqueFwName(GW_ZONE);
+		var created = zone ? '0' : '1';
+
+		/* Зона: пускаем всё, что приходит из ZeroTier, и NAT-им LAN→ZeroTier.
+		 * mtu_fix подрезает MSS, иначе TCP через туннель (MTU 2800) рвётся. */
+		var task = uciRun([ 'set', 'firewall.' + section + '=zone' ])
+			.then(function () {
+				return zone ? Promise.resolve()
+					: uciSet('firewall.' + section + '.name', zoneName);
+			})
+			.then(function () { return uciSet('firewall.' + section + '.input', 'ACCEPT'); })
+			.then(function () { return uciSet('firewall.' + section + '.output', 'ACCEPT'); })
+			.then(function () { return uciSet('firewall.' + section + '.forward', 'ACCEPT'); })
+			.then(function () { return uciSet('firewall.' + section + '.masq', '1'); })
+			.then(function () { return uciSet('firewall.' + section + '.mtu_fix', '1'); })
+			/* add_list не плодит дубликаты и не стирает чужие устройства зоны.
+			 * Если устройство записано скаляром, add_list не сработает — тогда set. */
+			.then(function () {
+				return uciRun([ 'add_list', 'firewall.' + section + '.device=' + FW_DEVICE ])
+					.catch(function () {
+						return uciSet('firewall.' + section + '.device', FW_DEVICE);
+					});
+			});
+
+		return task
+			.then(function () { return self.ensureForwarding('lan', zoneName, GW_FWD_LAN); })
+			.then(function () { return self.ensureForwarding(zoneName, 'lan', GW_FWD_ZT); })
+			.then(function () { return uciRun([ 'commit', 'firewall' ]); })
+			.then(function () {
+				return uciSet(CONF + '.global.gateway', '1')
+					.then(function () { return uciSet(CONF + '.global.gateway_zone', section); })
+					.then(function () { return uciSet(CONF + '.global.gateway_created', created); })
+					.then(uciCommit);
+			})
+			.then(function () { return self.enableManagedRoutes(); })
+			.then(function () { return self.reloadFirewall(); })
+			.then(function () { return self.loadConfig(); })
+			.then(function () { return self.refresh(false); })
+			.then(function () {
+				notify('Роутер стал участником сети: LAN выходит в ZeroTier через NAT. ' +
+					'Для входа из ZeroTier в LAN добавь маршрут в контроллере.', 'info');
+			});
+	},
+
+	disableGateway() {
+		var self = this;
+		var zone = this.gatewayZone();
+		var global = this.globalSection();
+		var globalOpts = (global && global.opts) || {};
+		var created = isTrue(globalOpts.gateway_created);
+		var zoneName = (zone && zone.opts.name) || GW_ZONE_NAME;
+		var fwdLan = this.gatewayForward('lan', zoneName);
+		var fwdZt = this.gatewayForward(zoneName, 'lan');
+
+		var task = Promise.resolve();
+
+		if (fwdLan)
+			task = task.then(function () { return uciRun([ 'delete', 'firewall.' + fwdLan.name ]).catch(function () { return null; }); });
+
+		if (fwdZt)
+			task = task.then(function () { return uciRun([ 'delete', 'firewall.' + fwdZt.name ]).catch(function () { return null; }); });
+
+		/* Чужую зону (созданную вручную) не трогаем — убираем только свои форвардинги. */
+		if (created && zone)
+			task = task.then(function () { return uciRun([ 'delete', 'firewall.' + zone.name ]).catch(function () { return null; }); });
+
+		return task
+			.then(function () { return uciRun([ 'commit', 'firewall' ]); })
+			.then(function () {
+				return uciSet(CONF + '.global.gateway', '0')
+					.then(function () { return uciSet(CONF + '.global.gateway_created', '0'); })
+					.then(uciCommit);
+			})
+			.then(function () { return self.reloadFirewall(); })
+			.then(function () { return self.loadConfig(); })
+			.then(function () { return self.refresh(false); })
+			.then(function () {
+				notify('Шлюз LAN ↔ ZeroTier выключен. Настройки сетей не менялись.', 'info');
+			});
+	},
+
+	ensureForwarding(src, dest, baseName) {
+		var existing = this.gatewayForward(src, dest);
+		var section = existing ? existing.name : this.uniqueFwName(baseName);
+
+		return uciRun([ 'set', 'firewall.' + section + '=forwarding' ])
+			.then(function () { return uciSet('firewall.' + section + '.src', src); })
+			.then(function () { return uciSet('firewall.' + section + '.dest', dest); });
+	},
+
+	/* Роутер должен применять маршруты сети, иначе LAN не знает, куда слать пакеты. */
+	enableManagedRoutes() {
+		var self = this;
+		var pending = this.networkSections().filter(function (n) {
+			return !isTrue(n.opts.allow_managed);
+		});
+
+		if (!pending.length)
+			return Promise.resolve(0);
+
+		var chain = Promise.resolve();
+
+		pending.forEach(function (net) {
+			chain = chain.then(function () {
+				return uciSet(CONF + '.' + net.name + '.allow_managed', '1');
+			});
+		});
+
+		return chain
+			.then(uciCommit)
+			.then(function () {
+				if (!self.state.running)
+					return null;
+
+				return Promise.all(pending.map(function (net) {
+					return cliRun('set', [ net.opts.id, 'allowManaged=1' ]);
+				}));
+			})
+			.then(function () { return pending.length; });
 	},
 
 	handleSaveApply: null,

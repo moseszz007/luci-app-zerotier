@@ -20,19 +20,24 @@
   `http://10.x.x.x/`, по которому LuCI открывается из ZeroTier-сети.
   Повторное нажатие правило удаляет. uhttpd в OpenWrt и так слушает
   `0.0.0.0:80/443`, поэтому больше ничего настраивать не нужно.
+- **Роутер как полноправный участник сети** — одна кнопка, чтобы устройства из
+  LAN ходили в ZeroTier без клиента на каждом из них: зона фаервола `zt*`
+  (input/output/forward ACCEPT, masquerade, MSS-clamp) и форвардинг
+  LAN ↔ ZeroTier; у подключённых сетей включается `allow_managed`.
+  Подробности — ниже.
 - Автообновление статуса и сетей каждые 5 секунд, без перезагрузки страницы.
 
 ## Установка (OpenWrt 25.12 / apk)
 
 ```sh
 cp luci-app-zerotier.rsa.pub /etc/apk/keys/
-apk add --allow-untrusted luci-app-zerotier-2026.11.28-r4.apk
+apk add --allow-untrusted luci-app-zerotier-2026.12.03-r1.apk
 ```
 
 ## Установка (OpenWrt 24.10 и старше / opkg)
 
 ```sh
-opkg install luci-app-zerotier_2026.11.28-r4_all.ipk
+opkg install luci-app-zerotier_2026.12.03-r1_all.ipk
 ```
 
 После установки: **VPN → ZeroTier**. Пакет `zerotier` ставится как зависимость
@@ -58,13 +63,39 @@ config network 'home'
 Init-скрипт собирает `/var/lib/zerotier-one` из этого конфига при каждом
 старте, поэтому панель пишет UCI (persist) и дублирует действие через
 `zerotier-cli` (instant). Панель требует `luci-base` и `zerotier`, rpcd-ACL
-разрешает только `zerotier-cli`, `/etc/init.d/zerotier`, uci `zerotier` и
-`service list`.
+разрешает только `zerotier-cli`, `/etc/init.d/zerotier`, `/etc/init.d/firewall`,
+`uci` и `service list`.
+
+## Роутер как шлюз LAN ↔ ZeroTier
+
+Кнопка **«Включить»** в блоке «Роутер — полноправный участник сети» делает
+роутер узлом, через который локальная сеть выходит в ZeroTier:
+
+- создаёт зону фаервола `zerotier` с шаблоном `zt*` (input/output/forward
+  `ACCEPT`, `masq`, `mtu_fix`) — LAN-клиенты NAT-ятся в адрес узла в ZeroTier;
+- добавляет форвардинг `lan → zerotier` и `zerotier → lan`;
+- у всех подключённых сетей включает `allow_managed`, чтобы роутер поставил
+  маршруты, которые раздаёт контроллер;
+- перезагружает firewall. Настройки сетей, порт и уже существующая зона
+  (если её создали вручную) не ломаются.
+
+После этого телефон, ТВ и ноутбук в LAN ходят на адреса ZeroTier (`10.x.x.x`)
+без клиента: трафик идёт на шлюз по умолчанию, а роутер отправляет его в
+туннель. Обратное направление, из ZeroTier в LAN, требует одного действия в
+контроллере: добавьте managed-route на подсеть LAN через адрес этого роутера в
+ZeroTier, например `192.168.1.0/24 via 10.147.20.5`. Панель показывает готовую
+строку с вашими адресами. Узел всё равно должен быть авторизован в контроллере.
+
+Кнопка **«Выключить»** убирает форвардинги, а зону удаляет только если её
+создавала панель. Флаги сетей остаются как были — их можно менять в таблице
+«Сети».
+
+Шаблон устройства `zt*` — синтаксис nftables/fw4 (OpenWrt 22.03 и новее).
 
 ## Сборка пакетов без SDK
 
 ```sh
-python3 scripts/build-packages.py --version 2026.11.28-r4
+python3 scripts/build-packages.py --version 2026.12.03-r1
 ```
 
 Результат в `dist/`: `.ipk`, `.apk` и `luci-app-zerotier.rsa.pub`.

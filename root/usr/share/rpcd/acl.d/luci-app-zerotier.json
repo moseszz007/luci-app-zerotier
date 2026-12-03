@@ -5,14 +5,14 @@
 			"ubus": {
 				"service": [ "list" ]
 			},
-			"uci": [ "zerotier" ]
+			"uci": [ "zerotier", "firewall", "network" ]
 		},
 		"write": {
 			"ubus": {
 				"file": [ "exec" ],
 				"service": [ "restart", "event" ]
 			},
-			"uci": [ "zerotier" ],
+			"uci": [ "zerotier", "firewall" ],
 			"file": {
 				"/usr/bin/zerotier-cli": [ "exec" ],
 				"/usr/sbin/zerotier-cli": [ "exec" ],
